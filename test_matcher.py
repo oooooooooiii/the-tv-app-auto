@@ -15,19 +15,19 @@ FIXED_DEMO_STREAM = "https://file.genoads.com/ch1.m3u8"
 BACKUP_LOGO = "https://i.ibb.co/1Yh8PdLH/1000459066.jpg"
 
 CATEGORY_SYNONYMS = {
-    "soccer": ["soccer", "football", "efl", "cup", "premier", "league", "laliga", "serie", "bundesliga", "ligue", "ucl", "uel", "mls", "fifa", "uefa"],
     "american football": ["american football", "nfl", "cfb", "ncaaf", "ncaa football", "college football"],
-    "basketball": ["basketball", "nba", "wnba", "euroleague", "ncaab"],
+    "soccer": ["soccer", "football", "efl", "epl", "premier league", "laliga", "la liga", "serie a", "bundesliga", "ligue 1", "ucl", "uel", "mls", "fifa", "uefa"],
+    "basketball": ["basketball", "nba", "wnba", "euroleague", "ncaab", "ncaa men", "ncaa women", "ncaa basketball", "college basketball"],
     "hockey": ["hockey", "nhl"],
     "baseball": ["baseball", "mlb"],
-    "racing": ["racing", "f1", "formula", "nascar", "cup series"],
+    "racing": ["racing", "f1", "formula", "nascar", "cup series", "motogp"],
     "fighting": ["fighting", "boxing", "mma", "ufc", "wwe", "wrestling"]
 }
 
 def clean_text(text):
     if not text:
         return ""
-    text = text.lower().strip()
+    text = str(text).lower().strip()
     text = re.sub(r'\b(f\.?c\.?|c\.?f\.?|a\.?f\.?c\.?|s\.?c\.?)\b', ' ', text)
     text = re.sub(r'\butd\b', 'united', text)
     text = re.sub(r'\bath\b', 'athletic', text)
@@ -37,17 +37,33 @@ def clean_text(text):
     meaningful = [w for w in tokens if w not in stopwords]
     return " ".join(meaningful)
 
+def get_canonical_sport(cleaned_cat):
+    if not cleaned_cat:
+        return ""
+    for main_cat, syns in CATEGORY_SYNONYMS.items():
+        for s in syns:
+            if re.search(r'\b' + re.escape(s) + r'\b', cleaned_cat):
+                return main_cat
+    return ""
+
 def are_categories_matching(cat1, cat2):
     c1 = clean_text(cat1)
     c2 = clean_text(cat2)
-    if not c1 or not c2:
+    if not c1 or not c2 or c1 == "sports" or c2 == "sports":
         return True
-    if c1 == c2 or c1 in c2 or c2 in c1:
+    if c1 == c2:
         return True
-    for main_cat, syns in CATEGORY_SYNONYMS.items():
-        c1_matched = any(s in c1 for s in syns)
-        c2_matched = any(s in c2 for s in syns)
-        if c1_matched and c2_matched:
+    w1 = set(c1.split())
+    w2 = set(c2.split())
+    gender_tags = {"men", "women", "fem", "ladies"}
+    if (w1 & gender_tags) and (w2 & gender_tags) and (w1 & gender_tags) != (w2 & gender_tags):
+        return False
+    s1 = get_canonical_sport(c1)
+    s2 = get_canonical_sport(c2)
+    if s1 and s2:
+        return s1 == s2
+    if not s1 and not s2:
+        if w1.issubset(w2) or w2.issubset(w1):
             return True
     return False
 
@@ -63,23 +79,31 @@ def is_team_similar(team_a, team_b):
     special_tags = {"u17", "u18", "u19", "u20", "u21", "u23", "women", "fem", "b", "ii", "reserves"}
     if (w1 & special_tags) != (w2 & special_tags):
         return False
+    generic_words = {"real", "city", "town", "state", "united", "sport", "sports", "live", "match", "inter", "north", "south", "east", "west", "saint", "new"}
     if w1.issubset(w2) or w2.issubset(w1):
-        shorter = t1 if len(t1) <= len(t2) else t2
-        if len(shorter) >= 4:
+        shorter_str = t1 if len(t1) <= len(t2) else t2
+        shorter_words = w1 if len(w1) <= len(w2) else w2
+        if len(shorter_words) == 1 and next(iter(shorter_words)) in generic_words:
+            return False
+        if len(shorter_str) >= 5:
             return True
     return False
 
 def split_teams(event_name):
     if not event_name:
         return "", ""
-    parts = re.split(r'\s+(?:vs\.?|at|-)\s+', event_name, maxsplit=1, flags=re.I)
+    parts = re.split(r'\s+(?:vs\.?|at)\s+', str(event_name), maxsplit=1, flags=re.I)
     if len(parts) == 2:
         return parts[0].strip(), parts[1].strip()
-    return event_name.strip(), event_name.strip()
+    parts = re.split(r'\s+[-–—]\s+', str(event_name), maxsplit=1)
+    if len(parts) == 2:
+        return parts[0].strip(), parts[1].strip()
+    return str(event_name).strip(), str(event_name).strip()
 
 def extract_raw_stream_url(link_str):
     if not link_str:
         return ""
+    link_str = str(link_str)
     url_match = re.search(r'url=([^"\'\s&]+)', link_str)
     if url_match:
         extracted = urllib.parse.unquote(url_match.group(1))
@@ -88,8 +112,13 @@ def extract_raw_stream_url(link_str):
         if direct_match:
             extracted = direct_match.group(1)
         else:
-            extracted = re.sub(r'<[^>]+>', '', link_str).strip()
-    if "no_link" in extracted or "no.link" in extracted:
+            src_match = re.search(r'src=["\']([^"\']+)["\']', link_str, flags=re.I)
+            if src_match:
+                extracted = src_match.group(1).strip()
+            else:
+                extracted = re.sub(r'<[^>]+>', '', link_str).strip()
+    lower_ext = extracted.lower()
+    if not extracted or "no_link" in lower_ext or "no.link" in lower_ext:
         return ""
     return extracted
 
@@ -136,18 +165,23 @@ def run_sync():
             sys.exit(1)
         raw_db = db_res.json()
         db_events = []
+        existing_keys = set()
         max_index = -1
         if isinstance(raw_db, list):
             for idx, ev in enumerate(raw_db):
-                if ev is not None:
-                    db_events.append((idx, ev))
+                if isinstance(ev, dict):
+                    key_str = str(idx)
+                    db_events.append((key_str, ev))
+                    existing_keys.add(key_str)
                     max_index = max(max_index, idx)
         elif isinstance(raw_db, dict):
             for k, ev in raw_db.items():
-                if ev is not None:
-                    parsed_k = int(k) if str(k).isdigit() else max_index + 1
-                    db_events.append((parsed_k, ev))
-                    max_index = max(max_index, parsed_k)
+                if isinstance(ev, dict):
+                    key_str = str(k)
+                    db_events.append((key_str, ev))
+                    existing_keys.add(key_str)
+                    if key_str.isdigit():
+                        max_index = max(max_index, int(key_str))
         print(f"[+] Found {len(db_events)} events in database.")
     except Exception as e:
         print(f"[ERROR] Failed to read database: {e}")
@@ -160,7 +194,18 @@ def run_sync():
             print(f"[!] API request failed: {api_res.status_code}")
             sys.exit(1)
         api_json = api_res.json()
-        api_matches = api_json.get("Live_Data", []) if isinstance(api_json, dict) else api_json
+        if isinstance(api_json, dict):
+            if isinstance(api_json.get("Live_Data"), list):
+                api_matches = api_json.get("Live_Data", [])
+            else:
+                api_matches = []
+                for v in api_json.values():
+                    if isinstance(v, list) and v and isinstance(v[0], dict) and ("Event_Name" in v[0] or "Link" in v[0] or "Team_A" in v[0]):
+                        api_matches.extend(v)
+        elif isinstance(api_json, list):
+            api_matches = api_json
+        else:
+            api_matches = []
         print(f"[+] Loaded {len(api_matches)} matches from API.\n")
     except Exception as e:
         print(f"[ERROR] Failed to fetch API: {e}")
@@ -168,6 +213,8 @@ def run_sync():
 
     grouped_api_matches = []
     for match in api_matches:
+        if not isinstance(match, dict):
+            continue
         category = match.get("Category") or match.get("League_Name") or "Sports"
         title = match.get("Event_Name") or match.get("Rivels") or ""
         team_a = match.get("Team_A") or match.get("Team A") or ""
@@ -214,6 +261,7 @@ def run_sync():
             })
 
     updated_count = 0
+    unchanged_count = 0
     created_count = 0
     next_index = max_index + 1
 
@@ -234,7 +282,9 @@ def run_sync():
         matched_db_idx = None
 
         for db_idx, db_event in db_events:
-            event_info = db_event.get("eventInfo", {})
+            event_info = db_event.get("eventInfo")
+            if not isinstance(event_info, dict):
+                event_info = {}
             db_cat = db_event.get("cat") or db_event.get("title") or ""
             db_team_a = event_info.get("teamA") or ""
             db_team_b = event_info.get("teamB") or ""
@@ -270,7 +320,9 @@ def run_sync():
 
             preserved_channels = []
             for ch in existing_channels:
-                ch_link = ch.get("link", "")
+                if not isinstance(ch, dict):
+                    continue
+                ch_link = str(ch.get("link") or "").lower()
                 if "no.link" in ch_link or "no_link" in ch_link:
                     continue
                 if ch.get("source") == "tta":
@@ -293,7 +345,13 @@ def run_sync():
                     print(f"[UPDATED] Event #{matched_db_idx} '{api_title}' -> Synced {len(new_tta_channels)} TTA stream(s) [{status_label}].")
                 else:
                     print(f"[!] Failed to update #{matched_db_idx}: {resp.status_code}")
+            else:
+                unchanged_count += 1
+                print(f"[UNCHANGED] Event #{matched_db_idx} '{api_title}' -> Already up to date.")
         else:
+            while str(next_index) in existing_keys:
+                next_index += 1
+
             now_utc = datetime.now(timezone.utc)
             start_utc = grp["utc_start"] or now_utc.strftime("%Y/%m/%d %H:%M:%S +0000")
             end_utc = grp["utc_end"] or (now_utc + timedelta(hours=3)).strftime("%Y/%m/%d %H:%M:%S +0000")
@@ -328,7 +386,9 @@ def run_sync():
             put_resp = requests.put(put_url, json=new_event_obj, timeout=10)
             if put_resp.status_code == 200:
                 print(f"[CREATED] Event #{next_index} '{api_title}' added as new match.")
-                db_events.append((next_index, new_event_obj))
+                new_key = str(next_index)
+                db_events.append((new_key, new_event_obj))
+                existing_keys.add(new_key)
                 next_index += 1
                 created_count += 1
             else:
@@ -339,6 +399,7 @@ def run_sync():
     print("=" * 50)
     print(f"Total Unique Matchups Processed: {len(grouped_api_matches)}")
     print(f"Total Existing Events Updated   : {updated_count}")
+    print(f"Total Existing Events Unchanged : {unchanged_count}")
     print(f"Total New Events Created        : {created_count}")
     print("=" * 50)
 
