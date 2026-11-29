@@ -29,9 +29,11 @@ def clean_text(text):
         return ""
     text = text.lower().strip()
     text = re.sub(r'\b(f\.?c\.?|c\.?f\.?|a\.?f\.?c\.?|s\.?c\.?)\b', ' ', text)
+    text = re.sub(r'\butd\b', 'united', text)
+    text = re.sub(r'\bath\b', 'athletic', text)
     text = re.sub(r'[\(\)\[\]\{\}\-–—_\.:;,/\\&]', ' ', text)
     tokens = text.split()
-    stopwords = {"vs", "at", "the", "fc", "cf", "afc", "sc", "club", "team", "utd", "united", "city", "town", "athletic", "ath", "real", "de", "ac", "inter"}
+    stopwords = {"vs", "at", "the", "fc", "cf", "afc", "sc", "club", "team", "de"}
     meaningful = [w for w in tokens if w not in stopwords]
     return " ".join(meaningful)
 
@@ -54,21 +56,23 @@ def is_team_similar(team_a, team_b):
     t2 = clean_text(team_b)
     if not t1 or not t2:
         return False
-    if t1 == t2 or t1 in t2 or t2 in t1:
+    if t1 == t2:
         return True
     w1 = set(t1.split())
     w2 = set(t2.split())
-    overlap = w1.intersection(w2)
-    if len(overlap) >= 1:
-        for word in overlap:
-            if len(word) >= 3:
-                return True
+    special_tags = {"u17", "u18", "u19", "u20", "u21", "u23", "women", "fem", "b", "ii", "reserves"}
+    if (w1 & special_tags) != (w2 & special_tags):
+        return False
+    if w1.issubset(w2) or w2.issubset(w1):
+        shorter = t1 if len(t1) <= len(t2) else t2
+        if len(shorter) >= 4:
+            return True
     return False
 
 def split_teams(event_name):
     if not event_name:
         return "", ""
-    parts = re.split(r'\s+(?:vs|at|-)\s+', event_name, maxsplit=1, flags=re.I)
+    parts = re.split(r'\s+(?:vs\.?|at|-)\s+', event_name, maxsplit=1, flags=re.I)
     if len(parts) == 2:
         return parts[0].strip(), parts[1].strip()
     return event_name.strip(), event_name.strip()
@@ -78,12 +82,16 @@ def extract_raw_stream_url(link_str):
         return ""
     url_match = re.search(r'url=([^"\'\s&]+)', link_str)
     if url_match:
-        return urllib.parse.unquote(url_match.group(1))
-    direct_match = re.search(r'(https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*)', link_str)
-    if direct_match:
-        return direct_match.group(1)
-    clean = re.sub(r'<[^>]+>', '', link_str).strip()
-    return clean
+        extracted = urllib.parse.unquote(url_match.group(1))
+    else:
+        direct_match = re.search(r'(https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*)', link_str)
+        if direct_match:
+            extracted = direct_match.group(1)
+        else:
+            extracted = re.sub(r'<[^>]+>', '', link_str).strip()
+    if "no_link" in extracted or "no.link" in extracted:
+        return ""
+    return extracted
 
 def is_main_stream(link_url):
     match = re.search(r'playlist/(\d+)/', link_url)
@@ -176,11 +184,13 @@ def run_sync():
         for grp in grouped_api_matches:
             if are_categories_matching(category, grp["category"]):
                 same_teams = (
-                    is_team_similar(team_a, grp["team_a"]) and is_team_similar(team_b, grp["team_b"])
-                ) or (
-                    is_team_similar(team_a, grp["team_b"]) and is_team_similar(team_b, grp["team_a"])
+                    bool(team_a and team_b and grp["team_a"] and grp["team_b"]) and (
+                        (is_team_similar(team_a, grp["team_a"]) and is_team_similar(team_b, grp["team_b"]))
+                        or
+                        (is_team_similar(team_a, grp["team_b"]) and is_team_similar(team_b, grp["team_a"]))
+                    )
                 )
-                same_title = is_team_similar(title, grp["title"])
+                same_title = bool(clean_text(title)) and clean_text(title) == clean_text(grp["title"])
                 if same_teams or same_title:
                     matched_group = grp
                     break
@@ -213,18 +223,12 @@ def run_sync():
         api_team_a = grp["team_a"]
         api_team_b = grp["team_b"]
 
-        valid_main_streams = []
+        target_streams = []
         for s in grp["raw_streams"]:
-            is_main, _ = is_main_stream(s)
-            if is_main and s not in valid_main_streams:
-                valid_main_streams.append(s)
+            if s and s not in target_streams:
+                target_streams.append(s)
 
-        if valid_main_streams:
-            target_streams = valid_main_streams
-            is_live_data = True
-        else:
-            target_streams = [FIXED_DEMO_STREAM]
-            is_live_data = False
+        is_live_data = len(target_streams) > 0
 
         matched_db_event = None
         matched_db_idx = None
@@ -236,6 +240,11 @@ def run_sync():
             db_team_b = event_info.get("teamB") or ""
             db_event_name = event_info.get("eventName") or db_event.get("title") or ""
 
+            if not db_team_a or not db_team_b:
+                parsed_db_a, parsed_db_b = split_teams(db_event_name)
+                db_team_a = db_team_a or parsed_db_a
+                db_team_b = db_team_b or parsed_db_b
+
             if not are_categories_matching(api_cat, db_cat):
                 continue
 
@@ -245,7 +254,7 @@ def run_sync():
                 is_team_similar(api_team_a, db_team_b) and is_team_similar(api_team_b, db_team_a)
             )
 
-            fallback_title_match = is_team_similar(api_title, db_event_name)
+            fallback_title_match = bool(clean_text(api_title)) and clean_text(api_title) == clean_text(db_event_name)
 
             if direct_teams_match or fallback_title_match:
                 matched_db_event = db_event
@@ -262,7 +271,7 @@ def run_sync():
             preserved_channels = []
             for ch in existing_channels:
                 ch_link = ch.get("link", "")
-                if "no.link" in ch_link:
+                if "no.link" in ch_link or "no_link" in ch_link:
                     continue
                 if ch.get("source") == "tta":
                     continue
@@ -280,7 +289,7 @@ def run_sync():
                 if resp.status_code == 200:
                     matched_db_event["channels_data"] = final_channels
                     updated_count += 1
-                    status_label = "LIVE" if is_live_data else "DEMO"
+                    status_label = "LIVE" if is_live_data else "EMPTY"
                     print(f"[UPDATED] Event #{matched_db_idx} '{api_title}' -> Synced {len(new_tta_channels)} TTA stream(s) [{status_label}].")
                 else:
                     print(f"[!] Failed to update #{matched_db_idx}: {resp.status_code}")
